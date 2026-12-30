@@ -1,0 +1,12 @@
+[Unit]
+Description=Share mouse and keyboard with Android
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+ExecStartPre=/usr/bin/adb wait-for-device
+TimeoutStartSec=infinity
+ExecStart=%h/.local/bin/scrcpy-mouse-fwd --edge right --mouse --keyboard
+
+[Install]
+WantedBy=graphical-session.target

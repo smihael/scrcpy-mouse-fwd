@@ -42,3 +42,14 @@ The default is mouse only. Combine the first three flags to choose what to share
 | `--server PATH` | Use a trusted scrcpy 5.2 server override |
 | `--test-edge` | Test capture for four seconds without Android |
 | `-h`, `--help` | Show all options |
+
+## systemd user service
+
+Run these commands from the repository to start mouse and keyboard sharing at login once Android connects, then approve the capture prompt.
+
+```bash
+install -Dm755 scrcpy-mouse-fwd ~/.local/bin/scrcpy-mouse-fwd
+install -Dm644 scrcpy-mouse-fwd.service ~/.config/systemd/user/scrcpy-mouse-fwd.service
+systemctl --user daemon-reload
+systemctl --user enable --now --no-block scrcpy-mouse-fwd.service
+```
