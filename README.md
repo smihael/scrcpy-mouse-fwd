@@ -1,20 +1,29 @@
 # scrcpy-mouse-fwd
 
-Share a mouse, keyboard and text clipboard between KDE Plasma Wayland and Android. Move the pointer across the selected screen edge to switch to Android.
+Share a mouse, keyboard and text clipboard between Android and a KDE Plasma or GNOME Wayland desktop. Move the pointer across the selected screen edge to switch to Android.
+
+Deskflow links computers, while this tool needs Android debugging enabled and an authorized ADB connection via USB, shared Wi-Fi, a portable hotspot or USB tethering.
 
 ## Setup on Debian or Ubuntu
 
-Use a Plasma Wayland session with InputCapture support. Enable USB debugging on Android, connect the device and approve the computer.
+Use a Wayland session with InputCapture support. Install the common dependencies and the line for your desktop.
 
 ```bash
-sudo apt install adb python3-gi libei1 xdg-desktop-portal xdg-desktop-portal-kde wl-clipboard
+sudo apt install adb python3-gi libei1 xdg-desktop-portal wl-clipboard
+sudo apt install xdg-desktop-portal-kde  # KDE Plasma
+sudo apt install xdg-desktop-portal-gnome gir1.2-gtk-3.0 xwayland  # GNOME
+```
+
+Test without Android using `./scrcpy-mouse-fwd --test-edge --edge right`.
+
+```bash
 adb devices
 ./scrcpy-mouse-fwd --edge right --mouse --keyboard --clipboard
 ```
 
-Approve the KDE capture prompt. Move back across the edge to return, press mouse Back or hold the wheel button for half a second. **Meta+Shift+Esc** releases capture in Plasma.
+Approve the desktop capture prompt. Move back across the edge to return, press mouse Back or hold the wheel button for half a second. **Super+Shift+Esc** releases capture by default.
 
-Type `pause`, `resume` or `quit` in the terminal. Clipboard sharing stays active while the pointer is on Linux, so pause before copying secrets.
+Type `pause`, `resume` or `quit` in the terminal. GNOME uses XWayland for live clipboard updates. Without it, laptop text syncs on edge crossing. Clipboard sharing stays active while the pointer is on Linux, so pause before copying secrets.
 
 ## Flags
 

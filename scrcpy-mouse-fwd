@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Forward selected Wayland inputs to Android via scrcpy.
+"""Forward KDE or GNOME Wayland inputs to Android via scrcpy.
     ./scrcpy-mouse-fwd --mouse --edge right
     ./scrcpy-mouse-fwd --keyboard --clipboard
     ./scrcpy-mouse-fwd --mouse --keyboard --clipboard --edge top
@@ -7,19 +7,19 @@
 With no flags the default is mouse only. The desktop pointer always triggers
 edge capture. Without mouse forwarding, move back toward the laptop or press
 Back to return. Clipboard sync also works without crossing an edge.
-Clipboard sharing needs wl-clipboard. Android updates are received in the
-background in bidirectional mode unless paused.
+Android clipboard updates are received in the background in bidirectional mode unless paused.
 
 Linux dependencies: Python 3.9+, PyGObject (Gio/GLib), libei.so.1,
 xdg-desktop-portal with InputCapture, adb and the scrcpy 5.2 server.
-Debian/Ubuntu: sudo apt install python3-gi libei1 adb xdg-desktop-portal-kde
+Debian/Ubuntu: install python3-gi libei1 adb and the KDE or GNOME portal.
+Live clipboard: wl-clipboard on KDE, gir1.2-gtk-3.0 and XWayland on GNOME.
 
 Close the regular scrcpy window first. Wake and unlock the tablet. Authorize
 the desktop portal. Cross the edge to enter.
 Type pause or resume in the terminal. A blank Enter does nothing. Selected inputs are forwarded
 while captured. Hold the wheel button for 0.5 s or use the mouse's Back thumb
 button to return. A tap still middle-clicks.
-Plasma's default Meta+Shift+Esc emergency shortcut disables capture.
+Super+Shift+Esc releases capture on Plasma and GNOME by default.
 Ctrl+C in the terminal stops the program. No root or input-group membership.
 
 'auto' briefly moves the Android pointer across the screen on startup. It reads
@@ -73,9 +73,11 @@ BUS = "org.freedesktop.portal.Desktop"
 OBJECT = "/org/freedesktop/portal/desktop"
 IFACE = "org.freedesktop.portal.InputCapture"
 SESSION = "org.freedesktop.portal.Session"
-KEYBOARD = 1                    # XDG InputCapture capability
-POINTER = 2                     # XDG InputCapture capability
-HID_ID = 2
+# XDG InputCapture capability bits for CreateSession/Start, distinct from libei.
+# https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html
+KEYBOARD = 1
+POINTER = 2
+HID_ID = 2  # Chosen locally. CREATE, INPUT and DESTROY must use the same ID.
 HOLD_SECONDS = 0.5
 # scrcpy 5.2 limits control messages to 256 KiB. The control-message header
 # uses 14 bytes; device clipboard messages use 5 bytes.
@@ -175,7 +177,8 @@ class Portal:
         except GLib.Error as ex:
             raise RuntimeError("No InputCapture portal. Check the Wayland session "
                                "and its desktop backend. " + ex.message) from ex
-        log("Approve input capture in the desktop dialog. Portal version", version)
+        log("Approve input capture in the desktop dialog. Portal version", version,
+            "on", os.getenv("XDG_CURRENT_DESKTOP", "Wayland"))
         opts = {"session_handle_token": V("s", token())}
         if version >= 2:
             data, = self.call("CreateSession2", V("(a{sv})", (opts,)))
@@ -292,37 +295,37 @@ class Receiver:
             if not ev:
                 break
             try:
+                # libei.h: enum ei_event_type. To trace an unfamiliar ID, use
+                # ei_event_type_to_string(kind) from the installed libei.so.1.
+                # https://libinput.pages.freedesktop.org/libei/api/group__libei.html
                 kind = self.event_get_type(ev)
-                if kind == 2:
+                if kind == 2:  # EI_EVENT_DISCONNECT
                     raise RuntimeError("Desktop input server disconnected.")
-                elif kind == 3:
+                elif kind == 3:  # EI_EVENT_SEAT_ADDED
                     if self.keyboard:
-                        # libei capability values are NOT the XDG portal bit values:
-                        # POINTER=1, POINTER_ABSOLUTE=2, KEYBOARD=4,
-                        # SCROLL=16, BUTTON=32. The previous version bound 2
-                        # (absolute pointer) instead of 4 (keyboard), so the portal
-                        # granted keyboard capture but libei never subscribed to it.
+                        # libei.h, enum ei_device_capability: relative pointer 1,
+                        # keyboard 4, scroll 16, button 32. Value 2 is absolute motion.
                         self.seat_bind_capabilities(self.event_get_seat(ev), 1, 4, 16, 32, None)
                     else:
                         self.seat_bind_capabilities(self.event_get_seat(ev), 1, 16, 32, None)
-                elif kind in (4, 6):
+                elif kind in (4, 6):  # SEAT_REMOVED or DEVICE_REMOVED
                     raise RuntimeError("Desktop removed the capture seat or pointer.")
-                elif kind == 8:
+                elif kind == 8:  # EI_EVENT_DEVICE_RESUMED
                     self.ready = True
-                elif kind == 200:
+                elif kind == 200:  # EI_EVENT_DEVICE_START_EMULATING
                     emit("start", self.event_emulating_get_sequence(ev))
-                elif kind in (201, 7):
+                elif kind in (201, 7):  # DEVICE_STOP_EMULATING or DEVICE_PAUSED
                     emit("stop")
-                elif kind == 300:
+                elif kind == 300:  # EI_EVENT_POINTER_MOTION
                     emit("motion", self.event_pointer_get_dx(ev), self.event_pointer_get_dy(ev))
                 elif kind == 700 and self.keyboard:  # EI_EVENT_KEYBOARD_KEY
                     emit("key", self.event_keyboard_get_key(ev),
                          self.event_keyboard_get_key_is_press(ev))
-                elif kind == 500:
+                elif kind == 500:  # EI_EVENT_BUTTON_BUTTON
                     emit("button", self.event_button_get_button(ev), self.event_button_get_is_press(ev))
-                elif kind == 600:
+                elif kind == 600:  # EI_EVENT_SCROLL_DELTA
                     emit("wheel", self.event_scroll_get_dx(ev)/15, -self.event_scroll_get_dy(ev)/15)
-                elif kind == 603:
+                elif kind == 603:  # EI_EVENT_SCROLL_DISCRETE uses 120 units per detent.
                     emit("wheel", self.event_scroll_get_discrete_dx(ev)/120,
                          -self.event_scroll_get_discrete_dy(ev)/120)
             finally:
@@ -334,7 +337,9 @@ class Receiver:
             self.ctx = None
 
 
-# Standard HID mouse. Five buttons, relative x/y, wheel, horizontal pan.
+# USB HID Usage Tables: Generic Desktop (0x01) X/Y/Wheel (0x30/0x31/0x38),
+# Button (0x09) and Consumer (0x0c) AC Pan (0x0238). The five-byte report is
+# five button bits plus padding, then signed X, Y, wheel and pan bytes.
 DESCRIPTOR = bytes.fromhex("""
     05 01 09 02 a1 01 09 01 a1 00
     05 09 19 01 29 05 15 00 25 01 75 01 95 05 81 02
@@ -343,6 +348,9 @@ DESCRIPTOR = bytes.fromhex("""
     05 0c 0a 38 02 95 01 81 06 c0 c0
 """)
 DEVICE_NAME = b"scrcpy-mouse-fwd mouse"
+# scrcpy v5.2 app/src/control_msg.h defines message IDs, control_msg.c writes
+# the big-endian fields. UHID_CREATE=12, UHID_INPUT=13, UHID_DESTROY=14.
+# https://github.com/Genymobile/scrcpy/tree/v5.2/app/src
 CREATE = (struct.pack(">BHHHB", 12, HID_ID, 0, 0, len(DEVICE_NAME)) + DEVICE_NAME
           + struct.pack(">H", len(DESCRIPTOR)) + DESCRIPTOR)
 DESTROY = struct.pack(">BH", 14, HID_ID)
@@ -542,6 +550,7 @@ class Android:
             raise RuntimeError("Android disconnected. Reconnect ADB and restart.")
         self.rx_buffer.extend(chunk)
         messages = []
+        # Incoming IDs have a separate namespace: scrcpy app/src/device_msg.h.
         while self.rx_buffer:
             kind = self.rx_buffer[0]
             if kind == 0:  # DEVICE_MSG_TYPE_CLIPBOARD: type + uint32 length + UTF-8
@@ -633,6 +642,7 @@ def calibration(far, near):
 
 # Linux evdev KEY_* values: /usr/include/linux/input-event-codes.h
 # Android KEYCODE_* values: https://developer.android.com/reference/android/view/KeyEvent
+# Example: KEY_B is 48 in evdev and KEYCODE_B is 30 on Android.
 # Android applies the tablet's own keyboard layout to the resulting key events.
 # Linux numbers letters by physical row. Android numbers A through Z from 29.
 EVDEV_TO_ANDROID = {
@@ -656,7 +666,8 @@ EVDEV_TO_ANDROID.update({
     59: 131, 60: 132, 61: 133, 62: 134, 63: 135, 64: 136,
     65: 137, 66: 138, 67: 139, 68: 140, 87: 141, 88: 142,
 })
-# Android meta-state bits (including side-specific bits).
+# Android KeyEvent.META_* masks combine the generic and side-specific flags.
+# For example KEY_LEFTSHIFT (42) needs META_SHIFT_ON (1) | META_SHIFT_LEFT_ON (64).
 MODIFIER_META = {
     42: 0x00000041, 54: 0x00000081,
     56: 0x00000012, 100: 0x00000022,
@@ -821,6 +832,8 @@ class EdgeMouse:
                     self.buttons &= ~4
                     self.send()
                 return
+            # Linux BTN_LEFT/RIGHT/EXTRA/FORWARD -> HID button bits 0/1/4.
+            # Middle (bit 2) and Back (bit 3) are handled above for local return.
             mask = {272: 1, 273: 2, 276: 16, 277: 16}.get(a, 0)
             if mask:
                 self.buttons = (self.buttons | mask) if b else (self.buttons & ~mask)
@@ -868,15 +881,47 @@ class EdgeMouse:
         self.worker.shutdown(wait=False, cancel_futures=True)
 
 
+def is_gnome():
+    return "gnome" in os.getenv("XDG_CURRENT_DESKTOP", "").lower().split(":")
+
+
+def gnome_clipboard():
+    """Use Mutter's XWayland selection bridge without creating a focused window."""
+    if not os.getenv("DISPLAY"):
+        return None
+    previous = os.environ.get("GDK_BACKEND")
+    try:
+        os.environ["GDK_BACKEND"] = "x11"
+        import gi
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gdk, Gtk
+        display = Gdk.Display.get_default()
+        if display and display.supports_selection_notification():
+            return Gtk.Clipboard.get_for_display(display, Gdk.SELECTION_CLIPBOARD)
+    except (ImportError, ValueError, RuntimeError) as exc:
+        log("GNOME clipboard bridge unavailable:", exc)
+    finally:
+        if previous is None:
+            os.environ.pop("GDK_BACKEND", None)
+        else:
+            os.environ["GDK_BACKEND"] = previous
+    return None
+
+
 class ClipboardBridge:
-    """Plain-text clipboard synchronization over scrcpy and Wayland wl-clipboard."""
+    """Share text through the desktop clipboard and scrcpy."""
     def __init__(self, android, mode):
         self.android = android
         self.mode = mode
+        self.gnome = is_gnome()
+        self.gtk_clip = gnome_clipboard() if self.gnome else None
+        self.handler = None
         self.wl_copy = shutil.which("wl-copy")
         self.wl_paste = shutil.which("wl-paste")
-        if not self.wl_copy or not self.wl_paste:
-            raise RuntimeError("Clipboard sync needs wl-clipboard. Install it (Debian/Ubuntu: sudo apt install wl-clipboard; Arch: sudo pacman -S wl-clipboard).")
+        if self.gtk_clip is None and (not self.wl_copy or not self.wl_paste):
+            raise RuntimeError("Install gir1.2-gtk-3.0 and xwayland for GNOME live sync."
+                               if self.gnome else "Install wl-clipboard for clipboard sharing.")
         self.last_host = None
         self.changed_at = None
         self.watcher = None
@@ -890,6 +935,13 @@ class ClipboardBridge:
         log("Clipboard sync:", mode)
 
     def watch_changes(self, portal, callback):
+        if self.gtk_clip is not None:
+            self.handler = self.gtk_clip.connect("owner-change", callback)
+            log("Live clipboard: GNOME via XWayland.")
+            return
+        if self.gnome:
+            log("GNOME clipboard: edge sync only. Live sync needs XWayland and GTK 3.")
+            return
         # Klipper signals changes. Read only the current selection, never history.
         service = "org.kde.klipper"
         bus = portal.bus
@@ -934,6 +986,9 @@ class ClipboardBridge:
             self.callback()
 
     def close(self):
+        if self.handler is not None:
+            self.gtk_clip.disconnect(self.handler)
+            self.handler = None
         if self.watcher:
             self.watcher.terminate()
             try:
@@ -944,6 +999,9 @@ class ClipboardBridge:
             self.watcher.stdout.close()
 
     def read_host(self):
+        if self.gtk_clip is not None:
+            text = self.gtk_clip.wait_for_text()
+            return text.encode("utf-8") if text else None
         # Prefer plain UTF-8 over HTML when browsers advertise both formats.
         for mime in ("text/plain;charset=utf-8", "text/plain", "text"):
             try:
@@ -969,6 +1027,11 @@ class ClipboardBridge:
             text = payload.decode("utf-8")
         except UnicodeDecodeError:
             log("Ignoring non-UTF-8 Android clipboard content.")
+            return
+        if self.gtk_clip is not None:
+            self.gtk_clip.set_text(text, -1)
+            self.last_host = payload
+            log("Clipboard: Android -> Linux", f"({len(payload)} bytes)")
             return
         try:
             result = subprocess.run([self.wl_copy, "--type", "text/plain;charset=utf-8"],
@@ -1112,7 +1175,7 @@ class Run:
             line = self.portal.barriers.get(opts.get("barrier_id"),
                                             next(iter(self.portal.barriers.values())))
             self.position = return_position(line, opts.get("cursor_position"), self.args.edge)
-            # Do not toggle the KDE capture session. Immediately hand back any
+            # Do not toggle the portal capture session. Immediately hand back any
             # crossing while paused; ignoring Activated leaves the pointer trapped.
             if self.paused:
                 self.portal.release(self.activation, self.position)
@@ -1229,7 +1292,8 @@ class Run:
                     GLib.PRIORITY_DEFAULT, self.clipboard.watcher.stdout.fileno(),
                     conditions, self.clipboard_pipe)
         log(f"Ready. Push through the {self.args.edge} edge.",
-            "Forwarding:", ", ".join(self.args.features),
+            "Test only. No Android connection." if self.args.test_edge else
+            "Forwarding: " + ", ".join(self.args.features),
             "Return: hold the wheel button 0.5 s or press mouse Back.",
             "Quit: Ctrl+C in this terminal.")
         self.loop.run()
