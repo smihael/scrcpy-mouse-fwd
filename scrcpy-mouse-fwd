@@ -461,6 +461,10 @@ def server_path(arg=None):
     return server
 
 
+class DeviceDisconnected(RuntimeError):
+    """Retryable loss of the ADB transport or scrcpy control channel."""
+
+
 class Android:
     """Start a private, control-only instance of scrcpy-server via the selected ADB transport."""
     def __init__(self, args, server):
@@ -478,6 +482,8 @@ class Android:
         ready = [v.split()[0] for v in devices.splitlines()
                  if len(v.split()) >= 2 and v.split()[1] == "device"]
         serial = args.serial or (ready[0] if len(ready) == 1 else None)
+        if not ready:
+            raise DeviceDisconnected("No authorized ADB device is connected.")
         if not serial or serial not in ready:
             raise RuntimeError("Connect and authorize one tablet or select one with -s SERIAL.\n"
                                + devices.strip())
@@ -547,7 +553,7 @@ class Android:
         """Read complete scrcpy 5.2 device messages from the bidirectional socket."""
         chunk = self.sock.recv(65536)
         if not chunk:
-            raise RuntimeError("Android disconnected. Reconnect ADB and restart.")
+            raise DeviceDisconnected("Android disconnected.")
         self.rx_buffer.extend(chunk)
         messages = []
         # Incoming IDs have a separate namespace: scrcpy app/src/device_msg.h.
@@ -1142,7 +1148,7 @@ class Run:
                 callback(*args)
                 return True
             except Exception as exc:
-                self.stop(str(exc) or type(exc).__name__)
+                self.stop(exc)
                 return True
         return watched
 
@@ -1261,7 +1267,7 @@ class Run:
 
     def tick(self):
         if self.android and self.android.proc.poll() is not None:
-            raise RuntimeError("scrcpy-server stopped. Check the terminal output.")
+            raise DeviceDisconnected("The scrcpy control session ended.")
         if self.wait_since and clock()-self.wait_since > 1.2:
             raise RuntimeError("No matching relative pointer stream. Releasing desktop capture.")
         if self.releasing and clock()-self.releasing > 1.8:
@@ -1297,8 +1303,10 @@ class Run:
             "Return: hold the wheel button 0.5 s or press mouse Back.",
             "Quit: Ctrl+C in this terminal.")
         self.loop.run()
+        if isinstance(self.error, (DeviceDisconnected, ConnectionError, TimeoutError)):
+            raise self.error
         if self.error:
-            raise RuntimeError(self.error)
+            raise RuntimeError(str(self.error) or type(self.error).__name__)
 
     def close(self):
         for watch in self.watches:
@@ -1376,7 +1384,17 @@ def main(argv=None, default_mode="mouse"):
         receiver.connect(fd, keyboard=keyboard and bool(portal.capabilities & KEYBOARD))
         portal.configure(args.edge)
         if android:
-            android.start()
+            try:
+                android.start()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                # The device can disappear while the portal dialog is open.
+                try:
+                    online = android.run("get-state", timeout=2) == "device"
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    online = False
+                if not online:
+                    raise DeviceDisconnected("ADB disconnected during startup.") from exc
+                raise
         run = Run(args, portal, receiver, android)
         stack.callback(run.close)
         run.run()
@@ -1387,6 +1405,9 @@ def cli(default_mode="mouse"):
         main(default_mode=default_mode)
     except KeyboardInterrupt:
         log("Stopped.")
+    except (DeviceDisconnected, ConnectionError, TimeoutError) as exc:
+        print(f"scrcpy-mouse-fwd: {exc}", file=sys.stderr)
+        sys.exit(os.EX_TEMPFAIL)  # 75: the user service re-runs adb wait-for-device.
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, GLib.Error) as e:
         sys.exit("scrcpy-mouse-fwd: " + str(e))
 

@@ -6,6 +6,9 @@ After=graphical-session-pre.target
 [Service]
 ExecStartPre=/usr/bin/adb wait-for-device
 TimeoutStartSec=infinity
+# Retry a lost connection, but respect a cancelled portal prompt or manual quit.
+RestartForceExitStatus=75
+RestartSec=3s
 ExecStart=%h/.local/bin/scrcpy-mouse-fwd --edge right --mouse --keyboard
 
 [Install]
