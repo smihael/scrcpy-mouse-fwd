@@ -1,11 +1,16 @@
 #!/usr/bin/python3
-"""Use a Linux mouse across the left or right edge of a Plasma Wayland desktop.
+"""Use a Linux mouse across the left or right edge of a Wayland desktop.
 
 Run as the desktop user. Example with the official scrcpy 5.2 Linux archive:
-    /usr/bin/python3 tablet_edge.py
-    /usr/bin/python3 tablet_edge.py -s 192.168.1.60:37123
-    /usr/bin/python3 tablet_edge.py --test-edge
-    /usr/bin/python3 tablet_edge.py --help
+    ./tablet_edge.py
+    ./tablet_edge.py --mode keyboard
+    ./tablet_edge.py --mode clipboard -s SERIAL
+    ./tablet_edge.py --test-edge
+
+Mouse mode requests only the pointer. Keyboard mode adds key forwarding.
+Clipboard mode adds text sync using wl-clipboard. Linux text is read on entry
+to Android, so wl-paste never polls while you use the laptop. Android text
+changes are sent back in bidirectional mode unless capture is paused.
 
 Linux dependencies: Python 3.9+, PyGObject (Gio/GLib), libei.so.1,
 xdg-desktop-portal with InputCapture, adb and the scrcpy 5.2 server.
@@ -13,8 +18,10 @@ Debian/Ubuntu: sudo apt install python3-gi libei1 adb xdg-desktop-portal-kde
 Arch: sudo pacman -S python-gobject libei android-tools xdg-desktop-portal-kde
 
 Close the regular scrcpy window first. Wake and unlock the tablet. Authorize
-the desktop portal. Push past the edge to enter. Hold the wheel button for
-0.5 s or use the mouse's Back thumb button to return. A tap still middle-clicks.
+the desktop portal. Cross the edge to enter.
+Press Enter in the foreground terminal to disable or resume capture. Selected inputs are forwarded
+while captured. Hold the wheel button for 0.5 s or use the mouse's Back thumb
+button to return. A tap still middle-clicks.
 Plasma's default Meta+Shift+Esc emergency shortcut disables capture.
 Ctrl+C in the terminal stops the program. No root or input-group membership.
 
@@ -65,9 +72,14 @@ BUS = "org.freedesktop.portal.Desktop"
 OBJECT = "/org/freedesktop/portal/desktop"
 IFACE = "org.freedesktop.portal.InputCapture"
 SESSION = "org.freedesktop.portal.Session"
+KEYBOARD = 1                    # XDG InputCapture capability
 POINTER = 2                     # XDG InputCapture capability
 HID_ID = 2
 HOLD_SECONDS = 0.5
+# scrcpy 5.2 limits control messages to 256 KiB. The control-message header
+# uses 14 bytes; device clipboard messages use 5 bytes.
+CLIPBOARD_OUT_MAX = (1 << 18) - 14
+CLIPBOARD_IN_MAX = (1 << 18) - 5
 clock = time.monotonic
 
 
@@ -135,29 +147,33 @@ class Portal:
             raise RuntimeError("Timed out waiting for the desktop permission dialog.")
         status, data = result[0]
         if status:
-            raise RuntimeError(f"KDE {name} was cancelled or denied (result {status}).")
+            raise RuntimeError(f"Desktop {name} was cancelled or denied (result {status}).")
         return data
 
-    def start(self):
+    def start(self, keyboard):
+        requested = POINTER | KEYBOARD if keyboard else POINTER
         try:
             version, = self.call("Get", V("(ss)", (IFACE, "version")),
                                  "org.freedesktop.DBus.Properties")
         except GLib.Error as ex:
-            raise RuntimeError("No InputCapture portal. Check the Plasma Wayland session "
-                               "and xdg-desktop-portal-kde. " + ex.message) from ex
-        log("Approve mouse capture in the KDE dialog. Portal version", version)
+            raise RuntimeError("No InputCapture portal. Check the Wayland session "
+                               "and its desktop backend. " + ex.message) from ex
+        log("Approve input capture in the desktop dialog. Portal version", version)
         opts = {"session_handle_token": V("s", token())}
         if version >= 2:
             data, = self.call("CreateSession2", V("(a{sv})", (opts,)))
             self.session = data["session_handle"]
             data = self.request("Start", "(osa{sv})", self.session, "",
-                                {"capabilities": V("u", POINTER)})
+                                {"capabilities": V("u", requested)})
         else:
-            opts["capabilities"] = V("u", POINTER)
+            opts["capabilities"] = V("u", requested)
             data = self.request("CreateSession", "(sa{sv})", "", opts)
             self.session = data["session_handle"]
-        if not data.get("capabilities", 0) & POINTER:
-            raise RuntimeError("KDE did not grant pointer capture.")
+        self.capabilities = data.get("capabilities", 0)
+        if not self.capabilities & POINTER:
+            raise RuntimeError("Desktop did not grant pointer capture.")
+        if keyboard and not self.capabilities & KEYBOARD:
+            log("Desktop did not grant keyboard capture; continuing with mouse only.")
         reply, fds = self.bus.call_with_unix_fd_list_sync(
             BUS, OBJECT, IFACE, "ConnectToEIS", V("(oa{sv})", (self.session, {})),
             None, Gio.DBusCallFlags.NONE, 5000, None, None)
@@ -172,7 +188,7 @@ class Portal:
                               self.session, {}, spec, data["zone_set"])
         failed = result.get("failed_barriers", [])
         if failed:
-            raise RuntimeError(f"KDE rejected edge(s) {failed}. Desktop zones: {data['zones']}")
+            raise RuntimeError(f"Desktop rejected edge(s) {failed}. Desktop zones: {data['zones']}")
         log("Desktop:", edge, "edge", list(self.barriers.values()))
 
     def listen(self, callback):
@@ -182,6 +198,9 @@ class Portal:
 
     def enable(self):
         self.call("Enable", V("(oa{sv})", (self.session, {})))
+
+    def disable(self):
+        self.call("Disable", V("(oa{sv})", (self.session, {})))
 
     def release(self, ident, xy):
         self.call("Release", V("(oa{sv})", (self.session, {
@@ -198,7 +217,7 @@ class Portal:
 
 
 class Receiver:
-    """libei receiver. Bind only pointer, scroll and button capabilities."""
+    """libei receiver for pointer, scroll, buttons and (when granted) keyboard."""
     def __init__(self):
         try:
             lib = C.CDLL("libei.so.1")
@@ -229,10 +248,13 @@ class Receiver:
             bind("event_scroll_get_discrete_d"+axis, C.c_int32, p)
         bind("event_button_get_button", u, p)
         bind("event_button_get_is_press", C.c_bool, p)
+        bind("event_keyboard_get_key", u, p)
+        bind("event_keyboard_get_key_is_press", C.c_bool, p)
         bind("event_unref", p, p)
         bind("unref", p, p)
 
-    def connect(self, fd):
+    def connect(self, fd, keyboard=True):
+        self.keyboard = keyboard
         self.ctx = self.new_receiver(None)
         if not self.ctx:
             os.close(fd)
@@ -245,7 +267,7 @@ class Receiver:
         deadline = clock() + 5
         while not self.ready:
             if clock() >= deadline:
-                raise RuntimeError("No relative pointer offered by KDE's input server.")
+                raise RuntimeError("No relative pointer offered by the desktop input server.")
             if select.select([self.fd], [], [], 0.2)[0]:
                 self.drain(lambda *event: None)
 
@@ -258,11 +280,19 @@ class Receiver:
             try:
                 kind = self.event_get_type(ev)
                 if kind == 2:
-                    raise RuntimeError("KDE input server disconnected.")
+                    raise RuntimeError("Desktop input server disconnected.")
                 elif kind == 3:
-                    self.seat_bind_capabilities(self.event_get_seat(ev), 1, 16, 32, None)
+                    if self.keyboard:
+                        # libei capability values are NOT the XDG portal bit values:
+                        # POINTER=1, POINTER_ABSOLUTE=2, KEYBOARD=4,
+                        # SCROLL=16, BUTTON=32. The previous version bound 2
+                        # (absolute pointer) instead of 4 (keyboard), so the portal
+                        # granted keyboard capture but libei never subscribed to it.
+                        self.seat_bind_capabilities(self.event_get_seat(ev), 1, 4, 16, 32, None)
+                    else:
+                        self.seat_bind_capabilities(self.event_get_seat(ev), 1, 16, 32, None)
                 elif kind in (4, 6):
-                    raise RuntimeError("KDE removed the capture seat or pointer.")
+                    raise RuntimeError("Desktop removed the capture seat or pointer.")
                 elif kind == 8:
                     self.ready = True
                 elif kind == 200:
@@ -271,6 +301,9 @@ class Receiver:
                     emit("stop")
                 elif kind == 300:
                     emit("motion", self.event_pointer_get_dx(ev), self.event_pointer_get_dy(ev))
+                elif kind == 700 and self.keyboard:  # EI_EVENT_KEYBOARD_KEY
+                    emit("key", self.event_keyboard_get_key(ev),
+                         self.event_keyboard_get_key_is_press(ev))
                 elif kind == 500:
                     emit("button", self.event_button_get_button(ev), self.event_button_get_is_press(ev))
                 elif kind == 600:
@@ -350,6 +383,8 @@ class Android:
         self.server = server_path(args.server)
         self.sock = self.proc = self.port = None
         self.pushed = False
+        self.rx_buffer = bytearray()
+        self.autosync = args.clipboard == "bidirectional"
         scid = f"{secrets.randbits(31):08x}"
         self.scid = scid
         self.remote = f"/data/local/tmp/tablet-edge-{scid}.jar"
@@ -384,7 +419,7 @@ class Android:
         self.proc = subprocess.Popen(self.adb + ["shell", f"CLASSPATH={self.remote}",
             "app_process", "/", "com.genymobile.scrcpy.Server", VERSION, "scid="+self.scid,
             "tunnel_forward=true", "video=false", "audio=false", "control=true",
-            "clipboard_autosync=false", "send_device_meta=false", "send_dummy_byte=true",
+            f"clipboard_autosync={str(self.autosync).lower()}", "send_device_meta=false", "send_dummy_byte=true",
             "power_on=false", "cleanup=true"], stdin=subprocess.DEVNULL)
         deadline = clock()+10
         while self.proc.poll() is None and clock() < deadline:
@@ -410,6 +445,58 @@ class Android:
 
     def send(self, *args, **kwargs):
         self.sock.sendall(reports(*args, **kwargs))
+
+    def send_key(self, keycode, pressed, repeat=0, meta=0):
+        # scrcpy 5.2 TYPE_INJECT_KEYCODE: type, action, keycode, repeat, metastate.
+        # Android KeyEvent actions: DOWN=0, UP=1. All integers are big-endian.
+        self.sock.sendall(struct.pack(">BBIII", 0, 0 if pressed else 1,
+                                      keycode, repeat, meta))
+
+    def send_clipboard(self, text):
+        # scrcpy 5.2 TYPE_SET_CLIPBOARD (9): type, sequence, paste, UTF-8 length, text.
+        payload = text.encode("utf-8")
+        if len(payload) > CLIPBOARD_OUT_MAX:
+            raise ValueError("Clipboard text exceeds scrcpy 5.2's 256 KiB message limit.")
+        # scrcpy 5.2 uses sequence 0 to mean that no acknowledgement is requested.
+        message = struct.pack(">BQBI", 9, 0, 0, len(payload)) + payload
+        self.sock.sendall(message)
+
+    def read_device_messages(self):
+        """Read complete scrcpy 5.2 device messages from the bidirectional socket."""
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise RuntimeError("Android disconnected. Reconnect ADB and restart.")
+        self.rx_buffer.extend(chunk)
+        messages = []
+        while self.rx_buffer:
+            kind = self.rx_buffer[0]
+            if kind == 0:  # DEVICE_MSG_TYPE_CLIPBOARD: type + uint32 length + UTF-8
+                if len(self.rx_buffer) < 5:
+                    break
+                size = struct.unpack_from(">I", self.rx_buffer, 1)[0]
+                if size > CLIPBOARD_IN_MAX:
+                    raise RuntimeError(f"Android clipboard message is too large ({size} bytes).")
+                total = 5 + size
+                if len(self.rx_buffer) < total:
+                    break
+                messages.append((kind, bytes(self.rx_buffer[5:total])))
+            elif kind == 1:  # DEVICE_MSG_TYPE_ACK_CLIPBOARD: type + uint64 sequence
+                total = 9
+                if len(self.rx_buffer) < total:
+                    break
+                messages.append((kind, bytes(self.rx_buffer[1:total])))
+            elif kind == 2:  # DEVICE_MSG_TYPE_UHID_OUTPUT: type + uint16 id + uint16 size + data
+                if len(self.rx_buffer) < 5:
+                    break
+                size = struct.unpack_from(">H", self.rx_buffer, 3)[0]
+                total = 5 + size
+                if len(self.rx_buffer) < total:
+                    break
+                messages.append((kind, bytes(self.rx_buffer[5:total])))
+            else:
+                raise RuntimeError(f"Unknown scrcpy device message type: {kind}.")
+            del self.rx_buffer[:total]
+        return messages
 
     def sprite(self):
         # Filter on the tablet. Never transmit the desktop layer list or screen data.
@@ -469,6 +556,49 @@ def calibration(far, near):
     return idx, near[idx], 1 if delta[axis] > 0 else -1
 
 
+# Linux evdev KEY_* values: /usr/include/linux/input-event-codes.h
+# Android KEYCODE_* values: https://developer.android.com/reference/android/view/KeyEvent
+# Android applies the tablet's own keyboard layout to the resulting key events.
+# Linux numbers letters by physical row. Android numbers A through Z from 29.
+EVDEV_TO_ANDROID = {
+    first + offset: 29 + ord(letter) - ord("A")
+    for first, row in ((16, "QWERTYUIOP"), (30, "ASDFGHJKL"), (44, "ZXCVBNM"))
+    for offset, letter in enumerate(row)
+}
+for _evdev, _android in zip(range(2, 11), range(8, 17)):
+    EVDEV_TO_ANDROID[_evdev] = _android       # KEY_1 .. KEY_9
+EVDEV_TO_ANDROID[11] = 7                     # KEY_0
+EVDEV_TO_ANDROID.update({
+    1: 111,       # Escape
+    12: 69, 13: 70, 14: 67, 15: 61, 28: 66,
+    26: 71, 27: 72, 39: 74, 40: 75, 41: 68, 43: 73,
+    51: 55, 52: 56, 53: 76, 57: 62,
+    42: 59, 54: 60, 29: 113, 97: 114,
+    56: 57, 100: 58, 125: 117, 126: 118,
+    58: 115, 127: 82,
+    102: 122, 103: 19, 104: 92, 105: 21,
+    106: 22, 107: 123, 108: 20, 109: 93, 110: 124, 111: 112,
+    59: 131, 60: 132, 61: 133, 62: 134, 63: 135, 64: 136,
+    65: 137, 66: 138, 67: 139, 68: 140, 87: 141, 88: 142,
+})
+# Android meta-state bits (including side-specific bits).
+MODIFIER_META = {
+    42: 0x00000041, 54: 0x00000081,
+    56: 0x00000012, 100: 0x00000022,
+    29: 0x00001000 | 0x00002000,
+    97: 0x00001000 | 0x00004000,
+    125: 0x00010000 | 0x00020000,
+    126: 0x00010000 | 0x00040000,
+}
+
+
+def android_meta_state(pressed):
+    state = 0
+    for code in pressed:
+        state |= MODIFIER_META.get(code, 0)
+    return state
+
+
 class EdgeMouse:
     def __init__(self, args, android, release):
         self.args = args
@@ -490,6 +620,20 @@ class EdgeMouse:
         self.last_toward = self.next_probe = 0.0
         self.failed = 0
         self.generation = 0
+        self.keys_down = set()
+
+    def release_keys(self):
+        if not self.device or not self.keys_down:
+            self.keys_down.clear()
+            return
+        # Release modifiers last so ordinary keys are lifted with their current
+        # modifier state, then leave Android with a completely clean key state.
+        order = sorted(self.keys_down, key=lambda k: k in MODIFIER_META)
+        for code in order:
+            self.keys_down.discard(code)
+            keycode = EVDEV_TO_ANDROID.get(code)
+            if keycode is not None:
+                self.device.send_key(keycode, False, meta=android_meta_state(self.keys_down))
 
     def prepare(self):
         if not self.device or self.args.return_mode != "auto":
@@ -524,7 +668,8 @@ class EdgeMouse:
             self.sample.cancel()
             self.sample = None
         if self.device:
-            self.device.send()  # release every button even on interrupted drags
+            self.release_keys()
+            self.device.send()  # release every mouse button even on interrupted drags
         self.reset()
 
     def send(self, **fields):
@@ -553,6 +698,18 @@ class EdgeMouse:
                     self.push = 0
                 self.push += delta
                 self.last_toward = now
+        elif kind == "key" and self.args.mode != "mouse":
+            code, pressed = a, bool(b)
+            keycode = EVDEV_TO_ANDROID.get(code)
+            if keycode is None or not self.device:
+                return
+            repeat = 1 if pressed and code in self.keys_down else 0
+            if pressed:
+                self.keys_down.add(code)
+            else:
+                self.keys_down.discard(code)
+            self.device.send_key(keycode, pressed, repeat=repeat,
+                                 meta=android_meta_state(self.keys_down))
         elif kind == "wheel":
             self.pan += a
             self.wheel += b
@@ -628,6 +785,68 @@ class EdgeMouse:
         self.worker.shutdown(wait=False, cancel_futures=True)
 
 
+class ClipboardBridge:
+    """Plain-text clipboard synchronization over scrcpy and Wayland wl-clipboard."""
+    def __init__(self, android, mode):
+        self.android = android
+        self.mode = mode
+        self.wl_copy = shutil.which("wl-copy")
+        self.wl_paste = shutil.which("wl-paste")
+        if not self.wl_copy or not self.wl_paste:
+            raise RuntimeError("Clipboard sync needs wl-clipboard. Install it (Debian/Ubuntu: sudo apt install wl-clipboard; Arch: sudo pacman -S wl-clipboard).")
+        self.last_host = None
+        log("Clipboard sync:", mode)
+
+    def read_host(self):
+        try:
+            result = subprocess.run([self.wl_paste, "--no-newline", "--type", "text"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=1.0, check=False)
+            if result.returncode == 0:
+                return result.stdout[:1024 * 1024]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def write_host(self, payload):
+        if len(payload) > CLIPBOARD_IN_MAX:
+            log("Ignoring Android clipboard larger than scrcpy 5.2's 256 KiB limit.")
+            return
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            log("Ignoring non-UTF-8 Android clipboard content.")
+            return
+        try:
+            result = subprocess.run([self.wl_copy, "--type", "text/plain;charset=utf-8"],
+                                    input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE, timeout=2.0, check=False)
+            if result.returncode:
+                detail = result.stderr.decode("utf-8", errors="replace").strip()
+                log("Could not update Linux clipboard:", detail or result.returncode)
+                return
+            self.last_host = payload
+            log("Clipboard: Android -> Linux", f"({len(payload)} bytes)")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log("Could not update Linux clipboard:", exc)
+
+    def device_to_host(self, payload):
+        if self.mode != "bidirectional":
+            return
+        if payload != self.last_host:
+            self.write_host(payload)
+
+    def sync_on_entry(self):
+        current = self.read_host()
+        if current is None or current == self.last_host:
+            return
+        try:
+            self.android.send_clipboard(current.decode("utf-8"))
+            self.last_host = current
+        except ValueError as exc:
+            log("Could not send clipboard to Android:", exc)
+
+
 class Run:
     def __init__(self, args, portal, receiver, android):
         self.args = args
@@ -636,10 +855,31 @@ class Run:
         self.android = android
         self.loop = GLib.MainLoop()
         self.mouse = EdgeMouse(args, android, self.release)
+        self.clipboard = (ClipboardBridge(android, args.clipboard)
+                          if android and args.clipboard != "off" else None)
         self.activation = self.sequence = self.error = None
         self.queued = []
         self.watches = []
         self.wait_since = self.releasing = None
+        self.paused = False
+
+    def terminal_input(self, fd, condition, *unused):
+        if condition & (GLib.IO_ERR | GLib.IO_HUP | GLib.IO_NVAL) or not os.read(fd, 4096):
+            self.stop()
+            return
+        if self.paused:
+            self.portal.enable()
+            self.paused = False
+            log("Edge capture enabled.")
+        else:
+            # Release alone leaves the portal armed for another crossing.
+            self.portal.disable()
+            self.paused = True
+            self.activation = self.sequence = self.wait_since = self.releasing = None
+            self.queued.clear()
+            if self.mouse.active:
+                self.mouse.leave()
+            log("Capture disabled. Press Enter to resume.")
 
     def stop(self, reason=None):
         if reason:
@@ -663,6 +903,8 @@ class Run:
             return
         self.wait_since = None
         self.mouse.enter()
+        if self.clipboard:
+            self.clipboard.sync_on_entry()
         events, self.queued = self.queued, []
         for event in events:
             self.mouse.event(*event)
@@ -672,6 +914,8 @@ class Run:
             return self.stop("Desktop capture session closed.")
         session, opts = params.unpack()
         if session != self.portal.session:
+            return
+        if self.paused and name in ("Activated", "Deactivated", "Disabled"):
             return
         if name == "Activated":
             self.releasing = None
@@ -691,13 +935,15 @@ class Run:
             if self.mouse.active:
                 self.mouse.leave()
         elif name == "Disabled":
-            log("KDE disabled capture. Run the script again to re-enable it.")
+            log("Desktop disabled capture. Run the script again to re-enable it.")
             self.stop()
         elif name == "ZonesChanged":
             self.stop("Monitor layout changed. Restart to recalculate the edge.")
 
     def ei_event(self, kind, *data):
         # EIS and D-Bus can arrive in either order. Pair them by activation ID.
+        if self.paused:
+            return
         if kind == "start":
             self.releasing = None
             self.sequence = data[0]
@@ -727,20 +973,21 @@ class Run:
 
     def eis_ready(self, fd, condition, *unused):
         if condition & (GLib.IO_ERR | GLib.IO_HUP | GLib.IO_NVAL):
-            raise RuntimeError("KDE input connection closed.")
+            raise RuntimeError("Desktop input connection closed.")
         self.receiver.drain(self.ei_event)
 
     def socket_ready(self, *unused):
-        if not self.android.sock.recv(4096):
-            raise RuntimeError("Android disconnected. Reconnect ADB and restart.")
+        for kind, payload in self.android.read_device_messages():
+            if kind == 0 and self.clipboard and not self.paused:
+                self.clipboard.device_to_host(payload)
 
     def tick(self):
         if self.android and self.android.proc.poll() is not None:
             raise RuntimeError("scrcpy-server stopped. Check the terminal output.")
         if self.wait_since and clock()-self.wait_since > 1.2:
-            raise RuntimeError("No matching relative pointer stream. Releasing KDE capture.")
+            raise RuntimeError("No matching relative pointer stream. Releasing desktop capture.")
         if self.releasing and clock()-self.releasing > 1.8:
-            raise RuntimeError("KDE did not confirm release. Closing the capture session.")
+            raise RuntimeError("Desktop did not confirm release. Closing the capture session.")
         self.mouse.tick()
 
     def run(self):
@@ -751,13 +998,17 @@ class Run:
             self.watches.append(GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT,
                                                        fd, conditions, self.guard(callback)))
         watch(self.receiver.fd, self.eis_ready)
+        if sys.stdin and sys.stdin.isatty() and os.tcgetpgrp(0) == os.getpgrp():
+            watch(0, self.terminal_input)
+            log("Press Enter in this terminal to pause or resume desktop capture.")
         if self.android:
             watch(self.android.sock.fileno(), self.socket_ready)
         self.watches.append(GLib.timeout_add(20, self.guard(self.tick)))
         self.portal.enable()
         log(f"Ready. Push through the {self.args.edge} edge.",
+            f"Mode: {self.args.mode}.",
             "Return: hold the wheel button 0.5 s or press mouse Back.",
-            "Emergency: Meta+Shift+Esc. Quit: Ctrl+C.")
+            "Quit: Ctrl+C in this terminal.")
         self.loop.run()
         if self.error:
             raise RuntimeError(self.error)
@@ -768,11 +1019,16 @@ class Run:
         self.mouse.close()
 
 
-def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Share a Plasma Wayland mouse with Android via scrcpy 5.2.")
+def parse_args(argv=None, default_mode="mouse"):
+    p = argparse.ArgumentParser(description="Share a Wayland mouse with Android via scrcpy 5.2.")
+    p.add_argument("--mode", choices=("mouse", "keyboard", "clipboard"), default=default_mode,
+                   help="mouse only, mouse + keyboard, or both with text clipboard (default: %(default)s)")
+    p.add_argument("--clipboard", choices=("bidirectional", "linux-to-android", "off"),
+                   help="clipboard direction in clipboard mode (default: bidirectional)")
     p.add_argument("-s", "--serial", help="exact serial or IP:port listed by adb devices")
     p.add_argument("--edge", choices=("left", "right"), default="left",
                    help="outermost Linux edge facing the tablet (left)")
+    p.add_argument("--full-edge", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--server", help="path to the official scrcpy 5.2 scrcpy-server file")
     p.add_argument("--speed", type=float, default=1.0, help="movement multiplier (1.0)")
     p.add_argument("--return-mode", choices=("auto", "estimate", "button"), default="auto",
@@ -780,17 +1036,21 @@ def parse_args(argv=None):
     p.add_argument("--span", type=int, default=1250,
                    help="tablet width in mouse counts for estimated return (1250)")
     p.add_argument("--test-edge", action="store_true",
-                   help="KDE only, no ADB. Auto-release each capture after four seconds")
+                   help="Portal only, no ADB. Auto-release each capture after four seconds")
     a = p.parse_args(argv)
+    if a.mode != "clipboard" and a.clipboard not in (None, "off"):
+        p.error("Use --mode clipboard to enable clipboard sync.")
+    if a.clipboard is None:
+        a.clipboard = "bidirectional" if a.mode == "clipboard" else "off"
     if not 0.05 <= a.speed <= 5 or not 50 <= a.span <= 20000:
         p.error("Use --speed 0.05 to 5 and --span 50 to 20000.")
     return a
 
 
-def main(argv=None):
-    args = parse_args(argv)
+def main(argv=None, default_mode="mouse"):
+    args = parse_args(argv, default_mode)
     if os.geteuid() == 0:
-        raise RuntimeError("Run as your normal, logged-in Plasma user without sudo.")
+        raise RuntimeError("Run as your normal, logged-in desktop user without sudo.")
     GLib.set_prgname("tablet-edge")
     GLib.set_application_name("Tablet Edge")
     def interrupted(*unused):
@@ -804,7 +1064,9 @@ def main(argv=None):
         stack.callback(receiver.close)
         portal = Portal()
         stack.callback(portal.close)
-        receiver.connect(portal.start())
+        keyboard = args.mode != "mouse"
+        fd = portal.start(keyboard)
+        receiver.connect(fd, keyboard=keyboard and bool(portal.capabilities & KEYBOARD))
         portal.configure(args.edge)
         if android:
             android.start()
@@ -813,10 +1075,14 @@ def main(argv=None):
         run.run()
 
 
-if __name__ == "__main__":
+def cli(default_mode="mouse"):
     try:
-        main()
+        main(default_mode=default_mode)
     except KeyboardInterrupt:
         log("Stopped.")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, GLib.Error) as e:
         sys.exit("Tablet Edge: " + str(e))
+
+
+if __name__ == "__main__":
+    cli()
