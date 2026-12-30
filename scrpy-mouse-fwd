@@ -1,16 +1,14 @@
 #!/usr/bin/python3
-"""Use a Linux mouse across the left or right edge of a Wayland desktop.
+"""Forward selected Wayland inputs to Android via scrcpy.
+    ./scrpy-mouse-fwd --mouse --edge right
+    ./scrpy-mouse-fwd --keyboard --clipboard
+    ./scrpy-mouse-fwd --mouse --keyboard --clipboard --edge top
 
-Run as the desktop user. Example with the official scrcpy 5.2 Linux archive:
-    ./tablet_edge.py
-    ./tablet_edge.py --mode keyboard
-    ./tablet_edge.py --mode clipboard -s SERIAL
-    ./tablet_edge.py --test-edge
-
-Mouse mode requests only the pointer. Keyboard mode adds key forwarding.
-Clipboard mode adds text sync using wl-clipboard. Linux text is read on entry
-to Android, so wl-paste never polls while you use the laptop. Android text
-changes are sent back in bidirectional mode unless capture is paused.
+With no flags the default is mouse only. The desktop pointer always triggers
+edge capture. Without mouse forwarding, move back toward the laptop or press
+Back to return. Clipboard alone syncs on entry and immediately releases capture.
+Clipboard sharing needs wl-clipboard. Android updates are received in the
+background in bidirectional mode unless paused.
 
 Linux dependencies: Python 3.9+, PyGObject (Gio/GLib), libei.so.1,
 xdg-desktop-portal with InputCapture, adb and the scrcpy 5.2 server.
@@ -30,7 +28,7 @@ only the Sprite row of SurfaceFlinger's hardware layer table over ADB to
 calibrate the return edge. This is optional and vendor-dependent. No pixels
 are read. If unavailable, the program estimates the return from mouse motion.
 For a reliable manual return with no position probes, use --return-mode button.
-The tablet retains its own pointer height. Linux restores the entry height.
+Linux restores the cursor along the entry edge.
 Restart after rotating the tablet or changing your monitor layout.
 
 The protocol targets scrcpy 5.2 specifically. See
@@ -92,15 +90,31 @@ def token():
 
 
 def zone_barriers(zones, edge):
-    """Only the complete outermost vertical edges. Ends are inclusive."""
+    """Use full outer edges in the portal's coordinate system."""
     zones = sorted(set(map(tuple, zones)), key=lambda z: (z[3], z[2]))
     if not zones or any(w < 2 or h < 2 for w, h, x, y in zones):
         raise RuntimeError("The desktop portal reported no usable screens.")
-    offset = (lambda z: z[2]) if edge == "left" else (lambda z: z[2]+z[0])
-    boundary = (min if edge == "left" else max)(map(offset, zones))
-    return {i+1: (boundary, y, boundary, y+h-1)
-            for i, (w, h, x, y) in enumerate(zones)
-            if offset((w, h, x, y)) == boundary}
+    axis = int(edge in ("top", "bottom"))
+    high = edge in ("right", "bottom")
+    def offset(zone):
+        return zone[2 + axis] + (zone[axis] if high else 0)
+    boundary = (max if high else min)(map(offset, zones))
+    barriers = {}
+    for i, zone in enumerate(zones, 1):
+        if offset(zone) != boundary:
+            continue
+        w, h, x, y = zone
+        barriers[i] = ((x, boundary, x+w-1, boundary) if axis else
+                       (boundary, y, boundary, y+h-1))
+    return barriers
+
+
+def return_position(line, cursor, edge):
+    x1, y1, x2, y2 = line
+    x, y = cursor or ((x1+x2)/2, (y1+y2)/2)
+    if edge in ("left", "right"):
+        return x1 + (18 if edge == "left" else -18), min(y2, max(y1, y))
+    return min(x2, max(x1, x)), y1 + (18 if edge == "top" else -18)
 
 
 class Portal:
@@ -259,7 +273,7 @@ class Receiver:
         if not self.ctx:
             os.close(fd)
             raise RuntimeError("libei failed to allocate a receiver.")
-        self.configure_name(self.ctx, b"Tablet Edge")
+        self.configure_name(self.ctx, b"scrpy-mouse-fwd")
         rc = self.setup_backend_fd(self.ctx, fd)  # libei owns fd from here
         if rc < 0:
             raise OSError(-rc, os.strerror(-rc))
@@ -328,7 +342,7 @@ DESCRIPTOR = bytes.fromhex("""
     05 01 09 30 09 31 09 38 15 81 25 7f 75 08 95 03 81 06
     05 0c 0a 38 02 95 01 81 06 c0 c0
 """)
-DEVICE_NAME = b"Tablet Edge mouse"
+DEVICE_NAME = b"scrpy-mouse-fwd mouse"
 CREATE = (struct.pack(">BHHHB", 12, HID_ID, 0, 0, len(DEVICE_NAME)) + DEVICE_NAME
           + struct.pack(">H", len(DESCRIPTOR)) + DESCRIPTOR)
 DESTROY = struct.pack(">BH", 14, HID_ID)
@@ -384,6 +398,7 @@ class Android:
         self.sock = self.proc = self.port = None
         self.pushed = False
         self.rx_buffer = bytearray()
+        self.mouse_enabled = args.mouse
         self.autosync = args.clipboard == "bidirectional"
         scid = f"{secrets.randbits(31):08x}"
         self.scid = scid
@@ -438,8 +453,9 @@ class Android:
             raise RuntimeError("scrcpy-server did not start. Check the server log and 5.2 version.")
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(0.35)
-        self.sock.sendall(CREATE)
-        time.sleep(0.45)  # Allow Android's input reader to recognize the new device.
+        if self.mouse_enabled:
+            self.sock.sendall(CREATE)
+            time.sleep(0.45)  # Allow Android's input reader to recognize the new device.
         if self.proc.poll() is not None:
             raise RuntimeError("Android closed the control connection. Check UHID support.")
 
@@ -509,7 +525,8 @@ class Android:
     def close(self):
         if self.sock:
             with contextlib.suppress(OSError):
-                self.sock.sendall(reports() + DESTROY)
+                if self.mouse_enabled:
+                    self.sock.sendall(reports() + DESTROY)
                 self.sock.shutdown(socket.SHUT_WR)
             self.sock.close()
         if self.proc:
@@ -604,7 +621,8 @@ class EdgeMouse:
         self.args = args
         self.device = android
         self.release = release
-        self.toward = 1 if args.edge == "left" else -1
+        self.vertical = args.edge in ("top", "bottom")
+        self.toward = 1 if args.edge in ("left", "top") else -1
         self.cal = None
         self.worker = ThreadPoolExecutor(max_workers=1)
         self.sample = None
@@ -635,13 +653,19 @@ class EdgeMouse:
             if keycode is not None:
                 self.device.send_key(keycode, False, meta=android_meta_state(self.keys_down))
 
+    def park(self, direction):
+        if self.vertical:
+            self.device.send(y=direction*8192)
+        else:
+            self.device.send(x=direction*8192)
+
     def prepare(self):
-        if not self.device or self.args.return_mode != "auto":
+        if not self.args.mouse or not self.device or self.args.return_mode != "auto":
             return
         log("Calibrating the tablet edges. The pointer will sweep across once.")
         positions = []
         for direction in (-self.toward, self.toward):
-            self.device.send(x=direction*8192)
+            self.park(direction)
             time.sleep(0.12)
             frame = self.device.sprite()
             if frame is None:
@@ -658,8 +682,8 @@ class EdgeMouse:
     def enter(self):
         self.reset()
         self.active = True
-        if self.device and self.args.return_mode != "button":
-            self.device.send(x=self.toward*8192)  # park at the edge facing Linux
+        if self.args.mouse and self.device and self.args.return_mode != "button":
+            self.park(self.toward)  # park at the edge facing Linux
         log("Android active." if self.device else "TEST: edge reached, returning within 4 seconds.")
 
     def leave(self):
@@ -669,11 +693,12 @@ class EdgeMouse:
             self.sample = None
         if self.device:
             self.release_keys()
-            self.device.send()  # release every mouse button even on interrupted drags
+            if self.args.mouse:
+                self.device.send()  # release every mouse button even on interrupted drags
         self.reset()
 
     def send(self, **fields):
-        if self.device:
+        if self.device and self.args.mouse:
             self.device.send(self.buttons, **fields)
 
     def event(self, kind, a, b):
@@ -688,7 +713,7 @@ class EdgeMouse:
             self.dy -= y
             if x or y:
                 self.send(x=x, y=y)
-            delta = self.toward*x
+            delta = self.toward * (y if self.vertical else x)
             self.depth = min(self.args.span, max(-100.0, self.depth-delta))
             if delta < 0 or self.buttons or self.middle_at:
                 self.push = 0
@@ -698,7 +723,7 @@ class EdgeMouse:
                     self.push = 0
                 self.push += delta
                 self.last_toward = now
-        elif kind == "key" and self.args.mode != "mouse":
+        elif kind == "key" and self.args.keyboard:
             code, pressed = a, bool(b)
             keycode = EVDEV_TO_ANDROID.get(code)
             if keycode is None or not self.device:
@@ -905,6 +930,8 @@ class Run:
         self.mouse.enter()
         if self.clipboard:
             self.clipboard.sync_on_entry()
+            if not self.args.mouse and not self.args.keyboard:
+                return self.release("clipboard synced")
         events, self.queued = self.queued, []
         for event in events:
             self.mouse.event(*event)
@@ -925,10 +952,7 @@ class Run:
             self.wait_since = clock()
             line = self.portal.barriers.get(opts.get("barrier_id"),
                                             next(iter(self.portal.barriers.values())))
-            x, y1, _, y2 = line
-            y = opts.get("cursor_position", (x, (y1+y2)/2))[1]
-            self.position = (x + (18 if self.args.edge == "left" else -18),
-                             min(y2, max(y1, y)))
+            self.position = return_position(line, opts.get("cursor_position"), self.args.edge)
             self.begin_if_ready()
         elif name == "Deactivated" and opts.get("activation_id") == self.activation:
             self.activation = self.wait_since = None
@@ -1006,7 +1030,7 @@ class Run:
         self.watches.append(GLib.timeout_add(20, self.guard(self.tick)))
         self.portal.enable()
         log(f"Ready. Push through the {self.args.edge} edge.",
-            f"Mode: {self.args.mode}.",
+            "Forwarding:", ", ".join(self.args.features),
             "Return: hold the wheel button 0.5 s or press mouse Back.",
             "Quit: Ctrl+C in this terminal.")
         self.loop.run()
@@ -1020,13 +1044,18 @@ class Run:
 
 
 def parse_args(argv=None, default_mode="mouse"):
-    p = argparse.ArgumentParser(description="Share a Wayland mouse with Android via scrcpy 5.2.")
-    p.add_argument("--mode", choices=("mouse", "keyboard", "clipboard"), default=default_mode,
-                   help="mouse only, mouse + keyboard, or both with text clipboard (default: %(default)s)")
-    p.add_argument("--clipboard", choices=("bidirectional", "linux-to-android", "off"),
-                   help="clipboard direction in clipboard mode (default: bidirectional)")
+    p = argparse.ArgumentParser(
+        description="Forward selected inputs to Android via scrcpy 5.2. Default: mouse only.",
+        epilog="Edge activation requires desktop pointer capture even without --mouse. "
+               "Clipboard alone syncs at the edge and returns immediately.")
+    p.add_argument("--mouse", action="store_true", help="forward motion, buttons and scrolling")
+    p.add_argument("--keyboard", action="store_true", help="forward keyboard events")
+    p.add_argument("--clipboard", nargs="?", const="bidirectional",
+                   choices=("bidirectional", "linux-to-android", "off"),
+                   help="share text via wl-clipboard (default direction: bidirectional)")
+    p.add_argument("--mode", choices=("mouse", "keyboard", "clipboard"), help=argparse.SUPPRESS)
     p.add_argument("-s", "--serial", help="exact serial or IP:port listed by adb devices")
-    p.add_argument("--edge", choices=("left", "right"), default="left",
+    p.add_argument("--edge", choices=("left", "right", "top", "bottom"), default="left",
                    help="outermost Linux edge facing the tablet (left)")
     p.add_argument("--full-edge", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--server", help="path to the official scrcpy 5.2 scrcpy-server file")
@@ -1034,14 +1063,22 @@ def parse_args(argv=None, default_mode="mouse"):
     p.add_argument("--return-mode", choices=("auto", "estimate", "button"), default="auto",
                    help="cursor layer with fallback, motion estimate, or manual return only")
     p.add_argument("--span", type=int, default=1250,
-                   help="tablet width in mouse counts for estimated return (1250)")
+                   help="tablet extent along the crossing axis in mouse counts for estimated return (1250)")
     p.add_argument("--test-edge", action="store_true",
                    help="Portal only, no ADB. Auto-release each capture after four seconds")
     a = p.parse_args(argv)
-    if a.mode != "clipboard" and a.clipboard not in (None, "off"):
-        p.error("Use --mode clipboard to enable clipboard sync.")
-    if a.clipboard is None:
-        a.clipboard = "bidirectional" if a.mode == "clipboard" else "off"
+    if a.mode and (a.mouse or a.keyboard):
+        p.error("Choose either legacy --mode or individual flags.")
+    if a.mode or not (a.mouse or a.keyboard or a.clipboard in ("bidirectional", "linux-to-android")):
+        # Preserve the original cumulative presets and mouse-only default.
+        preset = a.mode or default_mode
+        a.mouse = True
+        a.keyboard = preset in ("keyboard", "clipboard")
+        if preset == "clipboard" and a.clipboard is None:
+            a.clipboard = "bidirectional"
+    a.clipboard = a.clipboard or "off"
+    a.features = [name for name, enabled in (("mouse", a.mouse), ("keyboard", a.keyboard),
+                                             ("clipboard", a.clipboard != "off")) if enabled]
     if not 0.05 <= a.speed <= 5 or not 50 <= a.span <= 20000:
         p.error("Use --speed 0.05 to 5 and --span 50 to 20000.")
     return a
@@ -1051,8 +1088,8 @@ def main(argv=None, default_mode="mouse"):
     args = parse_args(argv, default_mode)
     if os.geteuid() == 0:
         raise RuntimeError("Run as your normal, logged-in desktop user without sudo.")
-    GLib.set_prgname("tablet-edge")
-    GLib.set_application_name("Tablet Edge")
+    GLib.set_prgname("scrpy-mouse-fwd")
+    GLib.set_application_name("scrpy-mouse-fwd")
     def interrupted(*unused):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
@@ -1064,8 +1101,11 @@ def main(argv=None, default_mode="mouse"):
         stack.callback(receiver.close)
         portal = Portal()
         stack.callback(portal.close)
-        keyboard = args.mode != "mouse"
+        keyboard = args.keyboard
         fd = portal.start(keyboard)
+        if keyboard and not args.mouse and not portal.capabilities & KEYBOARD:
+            os.close(fd)
+            raise RuntimeError("Keyboard capture was not granted.")
         receiver.connect(fd, keyboard=keyboard and bool(portal.capabilities & KEYBOARD))
         portal.configure(args.edge)
         if android:
@@ -1081,7 +1121,7 @@ def cli(default_mode="mouse"):
     except KeyboardInterrupt:
         log("Stopped.")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, GLib.Error) as e:
-        sys.exit("Tablet Edge: " + str(e))
+        sys.exit("scrpy-mouse-fwd: " + str(e))
 
 
 if __name__ == "__main__":
