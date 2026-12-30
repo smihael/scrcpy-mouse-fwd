@@ -1,23 +1,22 @@
 #!/usr/bin/python3
 """Forward selected Wayland inputs to Android via scrcpy.
-    ./scrpy-mouse-fwd --mouse --edge right
-    ./scrpy-mouse-fwd --keyboard --clipboard
-    ./scrpy-mouse-fwd --mouse --keyboard --clipboard --edge top
+    ./scrcpy-mouse-fwd --mouse --edge right
+    ./scrcpy-mouse-fwd --keyboard --clipboard
+    ./scrcpy-mouse-fwd --mouse --keyboard --clipboard --edge top
 
 With no flags the default is mouse only. The desktop pointer always triggers
 edge capture. Without mouse forwarding, move back toward the laptop or press
-Back to return. Clipboard alone syncs on entry and immediately releases capture.
+Back to return. Clipboard sync also works without crossing an edge.
 Clipboard sharing needs wl-clipboard. Android updates are received in the
 background in bidirectional mode unless paused.
 
 Linux dependencies: Python 3.9+, PyGObject (Gio/GLib), libei.so.1,
 xdg-desktop-portal with InputCapture, adb and the scrcpy 5.2 server.
 Debian/Ubuntu: sudo apt install python3-gi libei1 adb xdg-desktop-portal-kde
-Arch: sudo pacman -S python-gobject libei android-tools xdg-desktop-portal-kde
 
 Close the regular scrcpy window first. Wake and unlock the tablet. Authorize
 the desktop portal. Cross the edge to enter.
-Press Enter in the foreground terminal to disable or resume capture. Selected inputs are forwarded
+Type pause or resume in the terminal. A blank Enter does nothing. Selected inputs are forwarded
 while captured. Hold the wheel button for 0.5 s or use the mouse's Back thumb
 button to return. A tap still middle-clicks.
 Plasma's default Meta+Shift+Esc emergency shortcut disables capture.
@@ -55,10 +54,14 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import urllib.request
+import http.client
+import tempfile
+
 try:
     from gi.repository import Gio, GLib
 except ImportError:
-    sys.exit("Missing PyGObject. Use /usr/bin/python3 with python3-gi (Debian/Ubuntu) "
+    sys.exit("Missing PyGObject. Create the venv with /usr/bin/python3 -m venv --system-site-packages .venv and install python3-gi (Debian/Ubuntu) "
              "or python-gobject (Arch).")
 
 VERSION = "5.2"
@@ -213,9 +216,6 @@ class Portal:
     def enable(self):
         self.call("Enable", V("(oa{sv})", (self.session, {})))
 
-    def disable(self):
-        self.call("Disable", V("(oa{sv})", (self.session, {})))
-
     def release(self, ident, xy):
         self.call("Release", V("(oa{sv})", (self.session, {
             "activation_id": V("u", ident), "cursor_position": V("(dd)", xy)
@@ -273,7 +273,7 @@ class Receiver:
         if not self.ctx:
             os.close(fd)
             raise RuntimeError("libei failed to allocate a receiver.")
-        self.configure_name(self.ctx, b"scrpy-mouse-fwd")
+        self.configure_name(self.ctx, b"scrcpy-mouse-fwd")
         rc = self.setup_backend_fd(self.ctx, fd)  # libei owns fd from here
         if rc < 0:
             raise OSError(-rc, os.strerror(-rc))
@@ -342,7 +342,7 @@ DESCRIPTOR = bytes.fromhex("""
     05 01 09 30 09 31 09 38 15 81 25 7f 75 08 95 03 81 06
     05 0c 0a 38 02 95 01 81 06 c0 c0
 """)
-DEVICE_NAME = b"scrpy-mouse-fwd mouse"
+DEVICE_NAME = b"scrcpy-mouse-fwd mouse"
 CREATE = (struct.pack(">BHHHB", 12, HID_ID, 0, 0, len(DEVICE_NAME)) + DEVICE_NAME
           + struct.pack(">H", len(DESCRIPTOR)) + DESCRIPTOR)
 DESTROY = struct.pack(">BH", 14, HID_ID)
@@ -366,35 +366,97 @@ def reports(buttons=0, x=0, y=0, wheel=0, pan=0):
     return bytes(out)
 
 
-def server_path(arg):
+def find_adb():
+    adb = shutil.which("adb")
+    if adb:
+        return adb
+    try:
+        from adbutils import adb_path, AdbError
+    except ImportError:
+        raise RuntimeError("Install system adb or reinstall with the [adb] extra.") from None
+    try:
+        adb = adb_path()
+    except AdbError as exc:
+        raise RuntimeError("No usable adb from adbutils. Install system adb.") from exc
+    if not shutil.which(adb):
+        raise RuntimeError("ADB is not executable. Install system adb.")
+    return adb
+
+
+def adb_cli():
+    try:
+        adb = find_adb()
+        os.execv(adb, [adb, *sys.argv[1:]])
+    except (RuntimeError, OSError) as exc:
+        sys.exit(f"scrcpy-adb: {exc}")
+
+
+
+SERVER_URL = (f"https://github.com/Genymobile/scrcpy/releases/download/v{VERSION}/"
+              f"scrcpy-server-v{VERSION}")
+SERVER_LIMIT = 4 * 1024 * 1024
+
+
+def verified_server(path):
+    return (path.is_file() and path.stat().st_size <= SERVER_LIMIT
+            and hashlib.sha256(path.read_bytes()).hexdigest() == SERVER_SHA256)
+
+
+def server_path(arg=None):
+    """Resolve an explicit override or install a verified server in user data."""
     if arg:
         path = Path(arg).expanduser()
         if not path.is_file():
             raise RuntimeError(f"Server file missing: {path}")
         return path.resolve()
-    folder = "scrcpy-linux-x86_64-v"+VERSION
-    paths = [Path.home()/folder/"scrcpy-server",
-             Path.home()/"Downloads"/folder/"scrcpy-server",
-             Path.cwd()/"scrcpy-server",
-             Path(__file__).resolve().parent/"scrcpy-server",
-             Path("/usr/share/scrcpy/scrcpy-server"), Path("/usr/local/share/scrcpy/scrcpy-server")]
-    other = None
-    for path in paths:
-        if path.is_file():
-            if path.stat().st_size < 10000000 and hashlib.sha256(path.read_bytes()).hexdigest() == SERVER_SHA256:
-                return path.resolve()
-            other = other or path
-    if other:
-        raise RuntimeError(f"{other} differs from the official 5.2 standalone server. "
-                           "If you trust this 5.2 build, specify its path with --server.")
-    raise RuntimeError(f"Cannot find scrcpy {VERSION}'s scrcpy-server. "
-                       "Use --server /path/to/scrcpy-server from the official archive.")
+
+    home = Path.home()
+    folder = f"scrcpy-linux-x86_64-v{VERSION}"
+    data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not data_home.is_absolute():
+        data_home = home / ".local" / "share"
+    app_dir = data_home / "scrcpy-mouse-fwd"
+    server = app_dir / "assets" / f"scrcpy-server-v{VERSION}"
+    if verified_server(server):
+        return server
+
+    legacy = next((candidate for candidate in (
+        app_dir / server.name,
+        Path(__file__).parent / "scrcpy-server",
+        Path.cwd() / "scrcpy-server",
+        home / folder / "scrcpy-server",
+        home / "Downloads" / folder / "scrcpy-server",
+        Path("/usr/share/scrcpy/scrcpy-server"),
+        Path("/usr/local/share/scrcpy/scrcpy-server"),
+        data_home / "scrpy-mouse-fwd" / server.name,
+        home / ".cache" / "scrpy-mouse-fwd" / server.name,
+    ) if verified_server(candidate)), None)
+    try:
+        if legacy is not None:
+            log(f"Copying verified server to {server}")
+            payload = legacy.read_bytes()
+        else:
+            log(f"Downloading scrcpy-server {VERSION} to {server}")
+            with urllib.request.urlopen(SERVER_URL, timeout=30) as response:
+                payload = response.read(SERVER_LIMIT + 1)
+        if hashlib.sha256(payload).hexdigest() != SERVER_SHA256:
+            raise RuntimeError("Server failed SHA-256 verification.")
+        server.parent.mkdir(parents=True, exist_ok=True)
+        # Publish only complete verified files, even across concurrent launches.
+        with tempfile.TemporaryDirectory(dir=server.parent) as tmp:
+            staged = Path(tmp) / server.name
+            staged.write_bytes(payload)
+            staged.replace(server)
+    except (OSError, http.client.HTTPException, RuntimeError) as exc:
+        raise RuntimeError(f"Could not install {SERVER_URL}: {exc}. "
+                           f"Place the official server at {server} or use --server PATH.") from exc
+    return server
 
 
 class Android:
     """Start a private, control-only instance of scrcpy-server via the selected ADB transport."""
-    def __init__(self, args):
-        self.server = server_path(args.server)
+    def __init__(self, args, server):
+        self.server = server
         self.sock = self.proc = self.port = None
         self.pushed = False
         self.rx_buffer = bytearray()
@@ -403,10 +465,7 @@ class Android:
         scid = f"{secrets.randbits(31):08x}"
         self.scid = scid
         self.remote = f"/data/local/tmp/tablet-edge-{scid}.jar"
-        adb = shutil.which("adb")
-        if not adb:
-            raise RuntimeError("Install Android platform-tools and put adb on PATH.")
-        self.adb = [adb]
+        self.adb = [find_adb()]
         devices = self.run("devices")
         ready = [v.split()[0] for v in devices.splitlines()
                  if len(v.split()) >= 2 and v.split()[1] == "device"]
@@ -468,13 +527,12 @@ class Android:
         self.sock.sendall(struct.pack(">BBIII", 0, 0 if pressed else 1,
                                       keycode, repeat, meta))
 
-    def send_clipboard(self, text):
+    def send_clipboard(self, text, sequence):
         # scrcpy 5.2 TYPE_SET_CLIPBOARD (9): type, sequence, paste, UTF-8 length, text.
         payload = text.encode("utf-8")
         if len(payload) > CLIPBOARD_OUT_MAX:
             raise ValueError("Clipboard text exceeds scrcpy 5.2's 256 KiB message limit.")
-        # scrcpy 5.2 uses sequence 0 to mean that no acknowledgement is requested.
-        message = struct.pack(">BQBI", 9, 0, 0, len(payload)) + payload
+        message = struct.pack(">BQBI", 9, sequence, 0, len(payload)) + payload
         self.sock.sendall(message)
 
     def read_device_messages(self):
@@ -820,17 +878,87 @@ class ClipboardBridge:
         if not self.wl_copy or not self.wl_paste:
             raise RuntimeError("Clipboard sync needs wl-clipboard. Install it (Debian/Ubuntu: sudo apt install wl-clipboard; Arch: sudo pacman -S wl-clipboard).")
         self.last_host = None
+        self.changed_at = None
+        self.watcher = None
+        self.bus = None
+        self.next_check = 0
+        self.checking = False
+        self.fingerprint = None
+        self.klipper_error = False
+        self.sequence = 0
+        self.pending_until = None
         log("Clipboard sync:", mode)
 
-    def read_host(self):
+    def watch_changes(self, portal, callback):
+        # Klipper signals changes. Read only the current selection, never history.
+        service = "org.kde.klipper"
+        bus = portal.bus
+        sub = bus.signal_subscribe(service, "org.kde.klipper.klipper",
+                                   "clipboardHistoryUpdated", "/klipper",
+                                   None, 0, callback)
+        portal.subscriptions.append(sub)
+        self.bus = bus
+        self.callback = callback
+        # A running Klipper may never emit clipboardHistoryUpdated. Listen to
+        # Wayland directly as well, and check Klipper without opening a window.
+        self.watcher = subprocess.Popen(
+            [self.wl_paste, "--type", "text", "--watch", "printf", "."],
+            stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        log("Live clipboard: monitoring Wayland and KDE Klipper.")
+
+    def check_klipper(self):
+        # Only compare fingerprints. Never forward a Klipper history entry:
+        # the current selection may have been cleared or replaced with an image.
+        self.checking = True
+        self.next_check = clock() + 0.7
+        self.bus.call("org.kde.klipper", "/klipper", "org.kde.klipper.klipper",
+                      "getClipboardContents", None, GLib.VariantType.new("(s)"),
+                      Gio.DBusCallFlags.NO_AUTO_START, 600, None, self.checked)
+
+    def checked(self, bus, result, *unused):
+        self.checking = False
         try:
-            result = subprocess.run([self.wl_paste, "--no-newline", "--type", "text"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    timeout=1.0, check=False)
-            if result.returncode == 0:
-                return result.stdout[:1024 * 1024]
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+            text, = bus.call_finish(result).unpack()
+        except GLib.Error:
+            self.next_check = clock() + 5
+            if not self.klipper_error:
+                log("Klipper unavailable. Check KDE Clipboard if Wayland watching is also unavailable.")
+            self.klipper_error = True
+            return
+        if self.fingerprint is None or self.klipper_error:
+            log("KDE clipboard change detection ready.")
+        self.klipper_error = False
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        before, self.fingerprint = self.fingerprint, digest
+        if before is not None and before != digest and text:
+            self.callback()
+
+    def close(self):
+        if self.watcher:
+            self.watcher.terminate()
+            try:
+                self.watcher.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.watcher.kill()
+                self.watcher.wait()
+            self.watcher.stdout.close()
+
+    def read_host(self):
+        # Prefer plain UTF-8 over HTML when browsers advertise both formats.
+        for mime in ("text/plain;charset=utf-8", "text/plain", "text"):
+            try:
+                result = subprocess.run([self.wl_paste, "--no-newline", "--type", mime],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        timeout=1.0, check=False)
+            except subprocess.TimeoutExpired:
+                log("Clipboard: wl-paste timed out reading the Wayland clipboard.")
+                return None
+            except OSError as exc:
+                log("Clipboard: could not run wl-paste:", exc)
+                return None
+            if result.returncode == 0 and result.stdout:
+                return result.stdout
+        log("Clipboard: no readable text from wl-paste (exit", str(result.returncode) + ").")
         return None
 
     def write_host(self, payload):
@@ -862,14 +990,41 @@ class ClipboardBridge:
             self.write_host(payload)
 
     def sync_on_entry(self):
+        self.changed_at = None
+        return self.sync_host(force=True)
+
+    def sync_host(self, force=False):
         current = self.read_host()
-        if current is None or current == self.last_host:
-            return
+        if not force and current == self.last_host:
+            return False
+        if not current:
+            return False
+        # Android may clear or replace text even if Linux has not changed.
+        self.sequence += 1
         try:
-            self.android.send_clipboard(current.decode("utf-8"))
-            self.last_host = current
+            self.android.send_clipboard(current.decode("utf-8"), self.sequence)
         except ValueError as exc:
             log("Could not send clipboard to Android:", exc)
+            return False
+        self.last_host = current
+        self.pending_until = clock() + 2.0
+        log(f"Clipboard: Linux -> Android ({len(current)} bytes sent)")
+        return True
+
+    def acknowledge(self, payload):
+        if struct.unpack(">Q", payload)[0] == self.sequence:
+            self.pending_until = None
+            log("Clipboard: scrcpy acknowledged the request.")
+
+    def tick(self):
+        if self.bus is not None and not self.checking and clock() >= self.next_check:
+            self.check_klipper()
+        if self.changed_at is not None and clock() >= self.changed_at:
+            self.changed_at = None
+            self.sync_host()
+        if self.pending_until and clock() >= self.pending_until:
+            self.pending_until = None
+            log("Clipboard: no acknowledgement from scrcpy after 2 seconds.")
 
 
 class Run:
@@ -885,26 +1040,32 @@ class Run:
         self.activation = self.sequence = self.error = None
         self.queued = []
         self.watches = []
+        self.clipboard_watch = None
         self.wait_since = self.releasing = None
         self.paused = False
 
     def terminal_input(self, fd, condition, *unused):
-        if condition & (GLib.IO_ERR | GLib.IO_HUP | GLib.IO_NVAL) or not os.read(fd, 4096):
+        line = b"" if condition & (GLib.IO_ERR | GLib.IO_HUP | GLib.IO_NVAL) else os.read(fd, 4096)
+        if not line:
             self.stop()
             return
-        if self.paused:
-            self.portal.enable()
-            self.paused = False
-            log("Edge capture enabled.")
-        else:
-            # Release alone leaves the portal armed for another crossing.
-            self.portal.disable()
+        command = line.strip().lower()
+        if command in (b"quit", b"exit"):
+            self.stop()
+        elif command == b"pause" and not self.paused:
+            if self.activation is not None:
+                self.release("paused")
             self.paused = True
-            self.activation = self.sequence = self.wait_since = self.releasing = None
+            if self.clipboard:
+                self.clipboard.changed_at = None
             self.queued.clear()
-            if self.mouse.active:
-                self.mouse.leave()
-            log("Capture disabled. Press Enter to resume.")
+            self.sequence = None
+            log("Forwarding paused. Type resume to continue.")
+        elif command == b"resume" and self.paused:
+            self.paused = False
+            if self.clipboard:
+                self.clipboard.fingerprint = None
+            log("Forwarding resumed.")
 
     def stop(self, reason=None):
         if reason:
@@ -929,9 +1090,9 @@ class Run:
         self.wait_since = None
         self.mouse.enter()
         if self.clipboard:
-            self.clipboard.sync_on_entry()
+            sent = self.clipboard.sync_on_entry()
             if not self.args.mouse and not self.args.keyboard:
-                return self.release("clipboard synced")
+                return self.release("clipboard sent" if sent else "clipboard unavailable")
         events, self.queued = self.queued, []
         for event in events:
             self.mouse.event(*event)
@@ -942,8 +1103,6 @@ class Run:
         session, opts = params.unpack()
         if session != self.portal.session:
             return
-        if self.paused and name in ("Activated", "Deactivated", "Disabled"):
-            return
         if name == "Activated":
             self.releasing = None
             if self.mouse.active:
@@ -953,8 +1112,20 @@ class Run:
             line = self.portal.barriers.get(opts.get("barrier_id"),
                                             next(iter(self.portal.barriers.values())))
             self.position = return_position(line, opts.get("cursor_position"), self.args.edge)
+            # Do not toggle the KDE capture session. Immediately hand back any
+            # crossing while paused; ignoring Activated leaves the pointer trapped.
+            if self.paused:
+                self.portal.release(self.activation, self.position)
+                self.activation = self.wait_since = None
+                self.releasing = clock()
+                return
             self.begin_if_ready()
-        elif name == "Deactivated" and opts.get("activation_id") == self.activation:
+        elif name == "Deactivated":
+            if self.activation is None:
+                self.releasing = None
+                return
+            if opts.get("activation_id") != self.activation:
+                return
             self.activation = self.wait_since = None
             if self.mouse.active:
                 self.mouse.leave()
@@ -967,6 +1138,8 @@ class Run:
     def ei_event(self, kind, *data):
         # EIS and D-Bus can arrive in either order. Pair them by activation ID.
         if self.paused:
+            if kind == "stop":
+                self.releasing = None
             return
         if kind == "start":
             self.releasing = None
@@ -990,8 +1163,8 @@ class Run:
             return
         self.activation = self.sequence = self.wait_since = None
         self.queued.clear()
-        self.mouse.leave()
         self.portal.release(ident, self.position)
+        self.mouse.leave()
         self.releasing = clock()
         log(f"Linux active ({cause}).")
 
@@ -1000,10 +1173,28 @@ class Run:
             raise RuntimeError("Desktop input connection closed.")
         self.receiver.drain(self.ei_event)
 
+    def clipboard_changed(self, *unused):
+        if not self.paused:
+            # Coalesce bursts while the owner advertises the new formats.
+            self.clipboard.changed_at = clock() + 0.08
+
+    def clipboard_pipe(self, fd, condition, *unused):
+        try:
+            if condition & GLib.IO_IN and os.read(fd, 4096):
+                self.clipboard_changed()
+                return True
+        except OSError:
+            pass
+        self.clipboard_watch = None
+        log("Wayland watch unavailable. Using KDE Klipper for live sync.")
+        return False
+
     def socket_ready(self, *unused):
         for kind, payload in self.android.read_device_messages():
             if kind == 0 and self.clipboard and not self.paused:
                 self.clipboard.device_to_host(payload)
+            elif kind == 1 and self.clipboard:
+                self.clipboard.acknowledge(payload)
 
     def tick(self):
         if self.android and self.android.proc.poll() is not None:
@@ -1012,6 +1203,8 @@ class Run:
             raise RuntimeError("No matching relative pointer stream. Releasing desktop capture.")
         if self.releasing and clock()-self.releasing > 1.8:
             raise RuntimeError("Desktop did not confirm release. Closing the capture session.")
+        if self.clipboard and not self.paused:
+            self.clipboard.tick()
         self.mouse.tick()
 
     def run(self):
@@ -1024,11 +1217,17 @@ class Run:
         watch(self.receiver.fd, self.eis_ready)
         if sys.stdin and sys.stdin.isatty() and os.tcgetpgrp(0) == os.getpgrp():
             watch(0, self.terminal_input)
-            log("Press Enter in this terminal to pause or resume desktop capture.")
+            log("Terminal commands: pause, resume, quit. Blank Enter is ignored.")
         if self.android:
             watch(self.android.sock.fileno(), self.socket_ready)
         self.watches.append(GLib.timeout_add(20, self.guard(self.tick)))
         self.portal.enable()
+        if self.clipboard:
+            self.clipboard.watch_changes(self.portal, self.clipboard_changed)
+            if self.clipboard.watcher:
+                self.clipboard_watch = GLib.unix_fd_add_full(
+                    GLib.PRIORITY_DEFAULT, self.clipboard.watcher.stdout.fileno(),
+                    conditions, self.clipboard_pipe)
         log(f"Ready. Push through the {self.args.edge} edge.",
             "Forwarding:", ", ".join(self.args.features),
             "Return: hold the wheel button 0.5 s or press mouse Back.",
@@ -1040,6 +1239,10 @@ class Run:
     def close(self):
         for watch in self.watches:
             GLib.source_remove(watch)
+        if self.clipboard_watch is not None:
+            GLib.source_remove(self.clipboard_watch)
+        if self.clipboard:
+            self.clipboard.close()
         self.mouse.close()
 
 
@@ -1047,18 +1250,18 @@ def parse_args(argv=None, default_mode="mouse"):
     p = argparse.ArgumentParser(
         description="Forward selected inputs to Android via scrcpy 5.2. Default: mouse only.",
         epilog="Edge activation requires desktop pointer capture even without --mouse. "
-               "Clipboard alone syncs at the edge and returns immediately.")
+               "Clipboard changes sync even while the pointer is on Linux.")
     p.add_argument("--mouse", action="store_true", help="forward motion, buttons and scrolling")
     p.add_argument("--keyboard", action="store_true", help="forward keyboard events")
     p.add_argument("--clipboard", nargs="?", const="bidirectional",
                    choices=("bidirectional", "linux-to-android", "off"),
-                   help="share text via wl-clipboard (default direction: bidirectional)")
+                   help="share text immediately via wl-clipboard (default direction: bidirectional)")
     p.add_argument("--mode", choices=("mouse", "keyboard", "clipboard"), help=argparse.SUPPRESS)
     p.add_argument("-s", "--serial", help="exact serial or IP:port listed by adb devices")
     p.add_argument("--edge", choices=("left", "right", "top", "bottom"), default="left",
                    help="outermost Linux edge facing the tablet (left)")
     p.add_argument("--full-edge", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--server", help="path to the official scrcpy 5.2 scrcpy-server file")
+    p.add_argument("--server", help="override the scrcpy 5.2 server with a trusted file")
     p.add_argument("--speed", type=float, default=1.0, help="movement multiplier (1.0)")
     p.add_argument("--return-mode", choices=("auto", "estimate", "button"), default="auto",
                    help="cursor layer with fallback, motion estimate, or manual return only")
@@ -1088,14 +1291,14 @@ def main(argv=None, default_mode="mouse"):
     args = parse_args(argv, default_mode)
     if os.geteuid() == 0:
         raise RuntimeError("Run as your normal, logged-in desktop user without sudo.")
-    GLib.set_prgname("scrpy-mouse-fwd")
-    GLib.set_application_name("scrpy-mouse-fwd")
+    GLib.set_prgname("scrcpy-mouse-fwd")
+    GLib.set_application_name("scrcpy-mouse-fwd")
     def interrupted(*unused):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
     with contextlib.ExitStack() as stack:
         receiver = Receiver()
-        android = None if args.test_edge else Android(args)
+        android = None if args.test_edge else Android(args, server_path(args.server))
         if android:
             stack.callback(android.close)
         stack.callback(receiver.close)
@@ -1121,7 +1324,7 @@ def cli(default_mode="mouse"):
     except KeyboardInterrupt:
         log("Stopped.")
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, GLib.Error) as e:
-        sys.exit("scrpy-mouse-fwd: " + str(e))
+        sys.exit("scrcpy-mouse-fwd: " + str(e))
 
 
 if __name__ == "__main__":

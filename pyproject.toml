@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "scrcpy-mouse-fwd"
+version = "0.1.7"
+description = "Share KDE Wayland mouse, keyboard and clipboard with Android over scrcpy"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.urls]
+Repository = "https://github.com/smihael/scrcpy-mouse-fwd"
+
+[project.optional-dependencies]
+adb = ["adbutils==2.12.0"]
+
+[project.scripts]
+scrcpy-mouse-fwd = "scrcpy_mouse_fwd:cli"
+scrcpy-adb = "scrcpy_mouse_fwd:adb_cli"
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.targets.wheel.force-include]
+"scrcpy-mouse-fwd" = "scrcpy_mouse_fwd.py"
